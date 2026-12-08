@@ -1,0 +1,117 @@
+name: Build Signed Android APK (24h retention)
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Initialize Android platform scaffolding
+        run: flutter create --org cm.kernelforge.eco --project-name eco_mobile_agent --platforms android .
+
+      - name: Generate Release Keystore (Kernel Forge)
+        env:
+          KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          PASS="${KS_PASS:-kernelforge}"
+          KPASS="${KEY_PASS:-kernelforge}"
+          ALIAS="${KEY_ALIAS:-kernelforge}"
+          keytool -genkey -v \
+            -keystore android/app/upload-keystore.jks \
+            -storetype JKS \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -alias "$ALIAS" \
+            -storepass "$PASS" \
+            -keypass "$KPASS" \
+            -dname "CN=Kernel Forge Eco-Responsable, OU=Engineering, O=Kernel Forge, L=Yaounde, S=Centre, C=CM"
+          cat > android/key.properties << PROP
+          storePassword=$PASS
+          keyPassword=$KPASS
+          keyAlias=$ALIAS
+          storeFile=upload-keystore.jks
+          PROP
+
+      - name: Configure Gradle release signing
+        run: |
+          python3 - << 'PY'
+          import os, re
+          for path in ['android/app/build.gradle', 'android/app/build.gradle.kts']:
+              if not os.path.exists(path):
+                  continue
+              txt = open(path).read()
+              if path.endswith('.kts'):
+                  header = '''import java.util.Properties
+          import java.io.FileInputStream
+          val keystoreProperties = Properties()
+          val keystorePropertiesFile = rootProject.file("key.properties")
+          if (keystorePropertiesFile.exists()) {
+              keystoreProperties.load(FileInputStream(keystorePropertiesFile))
+          }
+          '''
+                  if 'keystoreProperties' not in txt:
+                      txt = header + txt
+                  signing_block = '''    signingConfigs {
+                  create("release") {
+                      keyAlias = keystoreProperties.getProperty("keyAlias")
+                      keyPassword = keystoreProperties.getProperty("keyPassword")
+                      storeFile = file(keystoreProperties.getProperty("storeFile"))
+                      storePassword = keystoreProperties.getProperty("storePassword")
+                  }
+              }
+              buildTypes {'''
+                  txt = txt.replace('buildTypes {', signing_block, 1)
+                  txt = txt.replace('signingConfig = signingConfigs.getByName("debug")', 'signingConfig = signingConfigs.getByName("release")')
+              else:
+                  header = '''def keystoreProperties = new Properties()
+          def keystorePropertiesFile = rootProject.file('key.properties')
+          if (keystorePropertiesFile.exists()) {
+              keystoreProperties.load(new FileInputStream(keystorePropertiesFile))
+          }
+          '''
+                  if 'keystoreProperties' not in txt:
+                      txt = header + txt
+                  signing_block = '''    signingConfigs {
+                  release {
+                      keyAlias keystoreProperties['keyAlias']
+                      keyPassword keystoreProperties['keyPassword']
+                      storeFile file(keystoreProperties['storeFile'])
+                      storePassword keystoreProperties['storePassword']
+                  }
+              }
+              buildTypes {'''
+                  txt = txt.replace('buildTypes {', signing_block, 1)
+                  txt = txt.replace('signingConfig signingConfigs.debug', 'signingConfig signingConfigs.release')
+              open(path, 'w').write(txt)
+              print("Patched", path)
+          PY
+
+      - name: Build Signed Release APK
+        run: |
+          flutter pub get
+          flutter build apk --release
+          cp build/app/outputs/flutter-apk/app-release.apk eco-mobile-agent-signed.apk
+
+      - name: Upload Signed APK (expires in 24h)
+        uses: actions/upload-artifact@v4
+        with:
+          name: eco-mobile-agent-signed-apk
+          path: eco-mobile-agent-signed.apk
+          retention-days: 1
