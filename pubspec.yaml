@@ -9,7 +9,6 @@ environment:
 dependencies:
   flutter:
     sdk: flutter
-  appwrite: ^13.0.0
   url_launcher: ^6.3.0
   http: ^1.2.2
 
